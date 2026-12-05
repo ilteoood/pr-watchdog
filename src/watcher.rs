@@ -3,7 +3,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Repo;
 use crate::dependabot;
-use crate::github::{trusted_users_approved, GitHubClient, PullRequest};
+use crate::github::{trusted_users_approved, GitHubClient, MergeOutcome, PullRequest};
 
 /// Run a single watchdog pass over all configured repositories.
 ///
@@ -148,7 +148,84 @@ async fn process_stack(
             "stack layer"
         );
     }
+
+    if let Some(layer) = untrusted_layer(&stack.layers) {
+        info!(
+            repo = %repo,
+            stack = stack.number,
+            layer = layer.number,
+            "stack has an untrusted layer; skipping"
+        );
+        return Ok(());
+    }
+
+    let run = merge_run(&stack.layers);
+    let Some(target) = run.last() else {
+        info!(
+            repo = %repo,
+            stack = stack.number,
+            "stack has no layer to merge; skipping"
+        );
+        return Ok(());
+    };
+
+    match client.merge_stack(repo, target.number).await? {
+        MergeOutcome::Pending => {
+            info!(
+                repo = %repo,
+                stack = stack.number,
+                layer = target.number,
+                "merging stack"
+            );
+        }
+        MergeOutcome::Merged => {
+            info!(
+                repo = %repo,
+                stack = stack.number,
+                layer = target.number,
+                "stack is already merged"
+            );
+        }
+        MergeOutcome::InFlight => {
+            info!(
+                repo = %repo,
+                stack = stack.number,
+                layer = target.number,
+                "merge is already in flight"
+            );
+        }
+        MergeOutcome::Refused(reason) => {
+            warn!(
+                repo = %repo,
+                stack = stack.number,
+                layer = target.number,
+                reason = %reason,
+                "GitHub refused to merge the stack"
+            );
+        }
+    }
+
     Ok(())
+}
+
+/// The layers a stack is merged as: the open, non-draft layers that start at
+/// the lowest open layer of the stack.
+fn merge_run(layers: &[DiscoveredLayer]) -> Vec<&DiscoveredLayer> {
+    let Some(first) = layers.iter().position(|layer| layer.open) else {
+        return Vec::new();
+    };
+
+    layers[first..]
+        .iter()
+        .take_while(|layer| layer.open && !layer.draft)
+        .collect()
+}
+
+/// The first open layer of a stack that is not trusted, if there is one.
+fn untrusted_layer(layers: &[DiscoveredLayer]) -> Option<&DiscoveredLayer> {
+    layers
+        .iter()
+        .find(|layer| layer.open && layer.trusted == Some(false))
 }
 
 async fn process_pull_request(
@@ -337,5 +414,73 @@ mod tests {
             .unwrap();
 
         assert_eq!(reason, Some("created by trusted user"));
+    }
+
+    fn layer(number: u64, open: bool, draft: bool, trusted: Option<bool>) -> DiscoveredLayer {
+        DiscoveredLayer {
+            number,
+            open,
+            merged: !open,
+            draft,
+            trusted,
+        }
+    }
+
+    #[test]
+    fn merge_run_covers_the_open_layers_above_the_merged_ones() {
+        let layers = vec![
+            layer(1, false, false, None),
+            layer(2, true, false, Some(true)),
+            layer(3, true, false, Some(true)),
+        ];
+
+        let run = merge_run(&layers);
+
+        assert_eq!(
+            run.iter().map(|layer| layer.number).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn merge_run_stops_at_a_draft_layer() {
+        let layers = vec![
+            layer(1, true, false, Some(true)),
+            layer(2, true, true, Some(true)),
+            layer(3, true, false, Some(true)),
+        ];
+
+        let run = merge_run(&layers);
+
+        assert_eq!(
+            run.iter().map(|layer| layer.number).collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn merge_run_is_empty_when_the_lowest_open_layer_is_a_draft() {
+        let layers = vec![
+            layer(1, true, true, Some(true)),
+            layer(2, true, false, Some(true)),
+        ];
+
+        assert!(merge_run(&layers).is_empty());
+    }
+
+    #[test]
+    fn untrusted_layer_reports_the_first_open_layer_without_trust() {
+        let layers = vec![
+            layer(1, false, false, None),
+            layer(2, true, false, Some(false)),
+            layer(3, true, false, Some(true)),
+        ];
+
+        assert_eq!(untrusted_layer(&layers).map(|layer| layer.number), Some(2));
+        assert!(untrusted_layer(&[
+            layer(1, false, false, None),
+            layer(2, true, false, Some(true))
+        ])
+        .is_none());
     }
 }

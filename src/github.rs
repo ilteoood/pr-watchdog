@@ -32,6 +32,35 @@ impl std::fmt::Display for MergeMethod {
     }
 }
 
+/// What GitHub answered when asked to merge a stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// GitHub accepted the merge request; the stack is being merged.
+    Pending,
+    /// The stack was already merged.
+    Merged,
+    /// A merge request for this stack is already in flight.
+    InFlight,
+    /// GitHub refused the merge.
+    Refused(String),
+}
+
+/// The body of an asynchronous merge response.
+#[derive(Debug, Deserialize)]
+struct MergeRequestBody {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    details: Option<MergeRequestDetails>,
+}
+
+/// The details of an asynchronous merge response.
+#[derive(Debug, Deserialize)]
+struct MergeRequestDetails {
+    #[serde(default)]
+    message: Option<String>,
+}
+
 /// A thin GitHub REST API client tailored to the watchdog's needs.
 #[derive(Clone)]
 pub struct GitHubClient {
@@ -248,6 +277,47 @@ impl GitHubClient {
             .await?;
         ensure_success(resp).await?;
         Ok(())
+    }
+
+    /// Ask GitHub to merge a whole stack: the pull request and every open
+    /// layer below it in the same stack land together.
+    pub async fn merge_stack(&self, repo: &Repo, number: u64) -> Result<MergeOutcome> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}/merge-async",
+            self.base_url, repo.owner, repo.name
+        );
+        let resp = self
+            .client
+            .put(&url)
+            .json(&serde_json::json!({ "merge_method": self.merge_method.as_str() }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::CONFLICT {
+            return Ok(MergeOutcome::InFlight);
+        }
+        if status == StatusCode::BAD_REQUEST {
+            let body = resp.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<MergeRequestBody>(&body)
+                .ok()
+                .and_then(|body| body.details.and_then(|details| details.message))
+                .unwrap_or(body);
+            return Ok(MergeOutcome::Refused(message));
+        }
+        let resp = ensure_success(resp).await?;
+        let body: MergeRequestBody = resp
+            .json()
+            .await
+            .context("failed to read the merge response")?;
+        Ok(match body.status.as_str() {
+            "merged" => MergeOutcome::Merged,
+            "failed" => MergeOutcome::Refused(
+                body.details
+                    .and_then(|details| details.message)
+                    .unwrap_or_else(|| "GitHub refused the merge".to_string()),
+            ),
+            _ => MergeOutcome::Pending,
+        })
     }
 
     /// Update a pull request branch with the latest base branch using GitHub's
