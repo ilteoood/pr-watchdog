@@ -99,9 +99,9 @@ that chain as a single unit:
 - A pull request that belongs to a stack is **never merged on its own**. It is
   merged together with the layers below it, in a single request.
 - The layers that are merged are the **run**: the open, non-draft layers that
-  start at the lowest open layer of the stack, up to the first draft or closed
-  layer. A draft or closed layer ends the run, and that layer and the layers
-  above it are left to a human.
+  start at the lowest layer of the stack that is not merged yet, up to the
+  first draft or closed layer. A draft or closed layer ends the run, and that
+  layer and the layers above it are left to a human.
 - Every open layer of the stack has to be **created or approved** by you or by
   a login in `TRUSTED_USERS`. A stack with one untrusted layer is left alone
   entirely: it is neither merged nor updated.

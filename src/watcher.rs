@@ -232,9 +232,8 @@ async fn update_behind_layer(
     run: &[&DiscoveredLayer],
 ) -> Result<bool> {
     for layer in run {
-        let base_sha = client.branch_sha(repo, &layer.base_branch).await?;
         let behind = client
-            .commits_behind(repo, &base_sha, &layer.head_sha)
+            .commits_behind(repo, &layer.base_branch, &layer.head_sha)
             .await?;
 
         if behind == 0 {
@@ -256,9 +255,9 @@ async fn update_behind_layer(
 }
 
 /// The layers a stack is merged as: the open, non-draft layers that start at
-/// the lowest open layer of the stack.
+/// the lowest layer of the stack that is not merged yet.
 fn merge_run(layers: &[DiscoveredLayer]) -> Vec<&DiscoveredLayer> {
-    let Some(first) = layers.iter().position(|layer| layer.open) else {
+    let Some(first) = layers.iter().position(|layer| !layer.merged) else {
         return Vec::new();
     };
 
@@ -463,11 +462,17 @@ mod tests {
         assert_eq!(reason, Some("created by trusted user"));
     }
 
-    fn layer(number: u64, open: bool, draft: bool, trusted: Option<bool>) -> DiscoveredLayer {
+    fn layer(
+        number: u64,
+        open: bool,
+        merged: bool,
+        draft: bool,
+        trusted: Option<bool>,
+    ) -> DiscoveredLayer {
         DiscoveredLayer {
             number,
             open,
-            merged: !open,
+            merged,
             draft,
             trusted,
             base_branch: "main".to_string(),
@@ -478,9 +483,9 @@ mod tests {
     #[test]
     fn merge_run_covers_the_open_layers_above_the_merged_ones() {
         let layers = vec![
-            layer(1, false, false, None),
-            layer(2, true, false, Some(true)),
-            layer(3, true, false, Some(true)),
+            layer(1, false, true, false, None),
+            layer(2, true, false, false, Some(true)),
+            layer(3, true, false, false, Some(true)),
         ];
 
         let run = merge_run(&layers);
@@ -494,9 +499,9 @@ mod tests {
     #[test]
     fn merge_run_stops_at_a_draft_layer() {
         let layers = vec![
-            layer(1, true, false, Some(true)),
-            layer(2, true, true, Some(true)),
-            layer(3, true, false, Some(true)),
+            layer(1, true, false, false, Some(true)),
+            layer(2, true, false, true, Some(true)),
+            layer(3, true, false, false, Some(true)),
         ];
 
         let run = merge_run(&layers);
@@ -510,8 +515,8 @@ mod tests {
     #[test]
     fn merge_run_is_empty_when_the_lowest_open_layer_is_a_draft() {
         let layers = vec![
-            layer(1, true, true, Some(true)),
-            layer(2, true, false, Some(true)),
+            layer(1, true, false, true, Some(true)),
+            layer(2, true, false, false, Some(true)),
         ];
 
         assert!(merge_run(&layers).is_empty());
@@ -520,16 +525,41 @@ mod tests {
     #[test]
     fn untrusted_layer_reports_the_first_open_layer_without_trust() {
         let layers = vec![
-            layer(1, false, false, None),
-            layer(2, true, false, Some(false)),
-            layer(3, true, false, Some(true)),
+            layer(1, false, true, false, None),
+            layer(2, true, false, false, Some(false)),
+            layer(3, true, false, false, Some(true)),
         ];
 
         assert_eq!(untrusted_layer(&layers).map(|layer| layer.number), Some(2));
         assert!(untrusted_layer(&[
-            layer(1, false, false, None),
-            layer(2, true, false, Some(true))
+            layer(1, false, true, false, None),
+            layer(2, true, false, false, Some(true))
         ])
         .is_none());
+    }
+    #[test]
+    fn merge_run_is_empty_when_a_layer_was_closed_without_merging() {
+        let layers = vec![
+            layer(1, false, false, false, None),
+            layer(2, true, false, false, Some(true)),
+        ];
+
+        assert!(merge_run(&layers).is_empty());
+    }
+
+    #[test]
+    fn merge_run_stops_at_a_layer_that_was_closed_without_merging() {
+        let layers = vec![
+            layer(1, true, false, false, Some(true)),
+            layer(2, false, false, false, None),
+            layer(3, true, false, false, Some(true)),
+        ];
+
+        let run = merge_run(&layers);
+
+        assert_eq!(
+            run.iter().map(|layer| layer.number).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 }

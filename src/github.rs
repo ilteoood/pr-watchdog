@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use reqwest::{header, Client, StatusCode};
+use reqwest::{header, Client, StatusCode, Url};
 use serde::Deserialize;
 
 use crate::config::Repo;
@@ -124,16 +124,9 @@ pub struct LayerHead {
     pub sha: String,
 }
 
-/// A branch and the commit it points at.
-#[derive(Debug, Deserialize)]
-struct Branch {
-    sha: String,
-}
-
 /// The commits one branch is behind another one by.
 #[derive(Debug, Deserialize)]
 struct Comparison {
-    #[serde(default)]
     behind_by: u32,
 }
 
@@ -367,25 +360,17 @@ impl GitHubClient {
         Ok(())
     }
 
-    /// The commit a branch points at.
-    pub async fn branch_sha(&self, repo: &Repo, branch: &str) -> Result<String> {
-        let url = format!(
-            "{}/repos/{}/{}/branches/{branch}",
-            self.base_url, repo.owner, repo.name
-        );
-        let resp = self.client.get(&url).send().await?;
-        let resp = ensure_success(resp).await?;
-        let tip: Branch = resp.json().await.context("failed to read the branch")?;
-        Ok(tip.sha)
-    }
-
     /// The commits a branch is behind another one by.
-    pub async fn commits_behind(&self, repo: &Repo, base_sha: &str, head_sha: &str) -> Result<u32> {
-        let url = format!(
-            "{}/repos/{}/{}/compare/{base_sha}...{head_sha}",
+    pub async fn commits_behind(&self, repo: &Repo, base: &str, head: &str) -> Result<u32> {
+        let mut url = Url::parse(&format!(
+            "{}/repos/{}/{}/compare",
             self.base_url, repo.owner, repo.name
-        );
-        let resp = self.client.get(&url).send().await?;
+        ))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("invalid compare reference: {base}...{head}"))?
+            .push(&format!("{base}...{head}"));
+
+        let resp = self.client.get(url).send().await?;
         let resp = ensure_success(resp).await?;
         let comparison: Comparison = resp
             .json()
@@ -511,6 +496,9 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn user(login: &str) -> Option<User> {
         Some(User {
@@ -691,5 +679,46 @@ mod tests {
                 .map(|user| user.login.as_str()),
             Some("bob")
         );
+    }
+
+    async fn merge_stack_outcome(status: u16, body: serde_json::Value) -> MergeOutcome {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/octo/demo/pulls/2/merge-async"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let client =
+            GitHubClient::with_base_url(&server.uri(), "token", MergeMethod::Squash).unwrap();
+        let repo = Repo {
+            owner: "octo".to_string(),
+            name: "demo".to_string(),
+        };
+
+        client.merge_stack(&repo, 2).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_stack_reports_what_github_answered() {
+        let cases = [
+            (409, json!({ "status": "pending" }), MergeOutcome::InFlight),
+            (
+                400,
+                json!({ "status": "failed", "details": { "message": "Pull request is closed." } }),
+                MergeOutcome::Refused("Pull request is closed.".to_string()),
+            ),
+            (202, json!({ "status": "pending" }), MergeOutcome::Pending),
+            (200, json!({ "status": "merged" }), MergeOutcome::Merged),
+            (
+                200,
+                json!({ "status": "failed", "details": { "message": "Base branch was modified." } }),
+                MergeOutcome::Refused("Base branch was modified.".to_string()),
+            ),
+        ];
+
+        for (status, body, expected) in cases {
+            assert_eq!(merge_stack_outcome(status, body).await, expected);
+        }
     }
 }
