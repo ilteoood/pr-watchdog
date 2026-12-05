@@ -721,4 +721,29 @@ mod tests {
             assert_eq!(merge_stack_outcome(status, body).await, expected);
         }
     }
+
+    #[tokio::test]
+    async fn commits_behind_escapes_a_branch_name_that_looks_like_a_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/compare/feature%231...head-sha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "behind_by": 2 })))
+            .mount(&server)
+            .await;
+
+        let client =
+            GitHubClient::with_base_url(&server.uri(), "token", MergeMethod::Squash).unwrap();
+        let repo = Repo {
+            owner: "octo".to_string(),
+            name: "demo".to_string(),
+        };
+
+        assert_eq!(
+            client
+                .commits_behind(&repo, "feature#1", "head-sha")
+                .await
+                .unwrap(),
+            2
+        );
+    }
 }
