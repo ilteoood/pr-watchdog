@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use reqwest::{header, Client, StatusCode};
+use reqwest::{header, Client, StatusCode, Url};
 use serde::Deserialize;
 
 use crate::config::Repo;
@@ -30,6 +30,35 @@ impl std::fmt::Display for MergeMethod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
     }
+}
+
+/// What GitHub answered when asked to merge a stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// GitHub accepted the merge request; the stack is being merged.
+    Pending,
+    /// The stack was already merged.
+    Merged,
+    /// A merge request for this stack is already in flight.
+    InFlight,
+    /// GitHub refused the merge.
+    Refused(String),
+}
+
+/// The body of an asynchronous merge response.
+#[derive(Debug, Deserialize)]
+struct MergeRequestBody {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    details: Option<MergeRequestDetails>,
+}
+
+/// The details of an asynchronous merge response.
+#[derive(Debug, Deserialize)]
+struct MergeRequestDetails {
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// A thin GitHub REST API client tailored to the watchdog's needs.
@@ -76,6 +105,29 @@ pub struct StackLayer {
     #[serde(default)]
     pub merged_at: Option<String>,
     pub user: Option<User>,
+    /// The branch this layer is based on.
+    pub base: LayerBase,
+    /// The branch this layer's changes live on.
+    pub head: LayerHead,
+}
+
+/// The branch a layer is based on.
+#[derive(Debug, Deserialize)]
+pub struct LayerBase {
+    #[serde(rename = "ref")]
+    pub branch: String,
+}
+
+/// The branch a layer's changes live on.
+#[derive(Debug, Deserialize)]
+pub struct LayerHead {
+    pub sha: String,
+}
+
+/// The commits one branch is behind another one by.
+#[derive(Debug, Deserialize)]
+struct Comparison {
+    behind_by: u32,
 }
 
 impl StackLayer {
@@ -250,6 +302,47 @@ impl GitHubClient {
         Ok(())
     }
 
+    /// Ask GitHub to merge a whole stack: the pull request and every open
+    /// layer below it in the same stack land together.
+    pub async fn merge_stack(&self, repo: &Repo, number: u64) -> Result<MergeOutcome> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}/merge-async",
+            self.base_url, repo.owner, repo.name
+        );
+        let resp = self
+            .client
+            .put(&url)
+            .json(&serde_json::json!({ "merge_method": self.merge_method.as_str() }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::CONFLICT {
+            return Ok(MergeOutcome::InFlight);
+        }
+        if status == StatusCode::BAD_REQUEST {
+            let body = resp.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<MergeRequestBody>(&body)
+                .ok()
+                .and_then(|body| body.details.and_then(|details| details.message))
+                .unwrap_or(body);
+            return Ok(MergeOutcome::Refused(message));
+        }
+        let resp = ensure_success(resp).await?;
+        let body: MergeRequestBody = resp
+            .json()
+            .await
+            .context("failed to read the merge response")?;
+        Ok(match body.status.as_str() {
+            "merged" => MergeOutcome::Merged,
+            "failed" => MergeOutcome::Refused(
+                body.details
+                    .and_then(|details| details.message)
+                    .unwrap_or_else(|| "GitHub refused the merge".to_string()),
+            ),
+            _ => MergeOutcome::Pending,
+        })
+    }
+
     /// Update a pull request branch with the latest base branch using GitHub's
     /// update-branch API (no local clone required).
     pub async fn update_branch(&self, repo: &Repo, number: u64) -> Result<()> {
@@ -265,6 +358,25 @@ impl GitHubClient {
             .await?;
         ensure_success(resp).await?;
         Ok(())
+    }
+
+    /// The commits a branch is behind another one by.
+    pub async fn commits_behind(&self, repo: &Repo, base: &str, head: &str) -> Result<u32> {
+        let mut url = Url::parse(&format!(
+            "{}/repos/{}/{}/compare",
+            self.base_url, repo.owner, repo.name
+        ))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("invalid compare reference: {base}...{head}"))?
+            .push(&format!("{base}...{head}"));
+
+        let resp = self.client.get(url).send().await?;
+        let resp = ensure_success(resp).await?;
+        let comparison: Comparison = resp
+            .json()
+            .await
+            .context("failed to read the branch comparison")?;
+        Ok(comparison.behind_by)
     }
 
     /// List every comment on a pull request's issue timeline, oldest first.
@@ -384,6 +496,9 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn user(login: &str) -> Option<User> {
         Some(User {
@@ -536,7 +651,7 @@ mod tests {
 
     #[test]
     fn stack_layers_are_parsed_bottom_to_top() {
-        let json = r#"{"id":1,"number":7,"open":true,"base":{"ref":"trunk","sha":null},"pull_requests":[{"number":2,"state":"closed","draft":false,"merged_at":"2026-12-05T09:03:14Z","user":{"login":"alice"}},{"number":3,"state":"open","draft":true,"merged_at":null,"user":{"login":"bob"}}]}"#;
+        let json = r#"{"id":1,"number":7,"open":true,"base":{"ref":"trunk","sha":null},"pull_requests":[{"number":2,"state":"closed","draft":false,"merged_at":"2026-12-05T09:03:14Z","user":{"login":"alice"},"base":{"ref":"trunk","sha":null},"head":{"ref":"alice/feature","sha":"aaa"}},{"number":3,"state":"open","draft":true,"merged_at":null,"user":{"login":"bob"},"base":{"ref":"alice/feature","sha":"aaa"},"head":{"ref":"bob/feature","sha":"bbb"}}]}"#;
 
         let stack: Stack = serde_json::from_str(json).unwrap();
 
@@ -553,6 +668,8 @@ mod tests {
         assert_eq!(stack.pull_requests[1].number, 3);
         assert!(stack.pull_requests[1].draft);
         assert!(stack.pull_requests[1].merged_at.is_none());
+        assert_eq!(stack.pull_requests[1].base.branch, "alice/feature");
+        assert_eq!(stack.pull_requests[1].head.sha, "bbb");
         assert!(stack.pull_requests[1].is_open());
         assert!(!stack.pull_requests[1].is_merged());
         assert_eq!(
@@ -561,6 +678,72 @@ mod tests {
                 .as_ref()
                 .map(|user| user.login.as_str()),
             Some("bob")
+        );
+    }
+
+    async fn merge_stack_outcome(status: u16, body: serde_json::Value) -> MergeOutcome {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/octo/demo/pulls/2/merge-async"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let client =
+            GitHubClient::with_base_url(&server.uri(), "token", MergeMethod::Squash).unwrap();
+        let repo = Repo {
+            owner: "octo".to_string(),
+            name: "demo".to_string(),
+        };
+
+        client.merge_stack(&repo, 2).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_stack_reports_what_github_answered() {
+        let cases = [
+            (409, json!({ "status": "pending" }), MergeOutcome::InFlight),
+            (
+                400,
+                json!({ "status": "failed", "details": { "message": "Pull request is closed." } }),
+                MergeOutcome::Refused("Pull request is closed.".to_string()),
+            ),
+            (202, json!({ "status": "pending" }), MergeOutcome::Pending),
+            (200, json!({ "status": "merged" }), MergeOutcome::Merged),
+            (
+                200,
+                json!({ "status": "failed", "details": { "message": "Base branch was modified." } }),
+                MergeOutcome::Refused("Base branch was modified.".to_string()),
+            ),
+        ];
+
+        for (status, body, expected) in cases {
+            assert_eq!(merge_stack_outcome(status, body).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn commits_behind_escapes_a_branch_name_that_looks_like_a_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/compare/feature%231...head-sha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "behind_by": 2 })))
+            .mount(&server)
+            .await;
+
+        let client =
+            GitHubClient::with_base_url(&server.uri(), "token", MergeMethod::Squash).unwrap();
+        let repo = Repo {
+            owner: "octo".to_string(),
+            name: "demo".to_string(),
+        };
+
+        assert_eq!(
+            client
+                .commits_behind(&repo, "feature#1", "head-sha")
+                .await
+                .unwrap(),
+            2
         );
     }
 }
