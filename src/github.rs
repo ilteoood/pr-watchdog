@@ -105,6 +105,36 @@ pub struct StackLayer {
     #[serde(default)]
     pub merged_at: Option<String>,
     pub user: Option<User>,
+    /// The branch this layer is based on.
+    pub base: LayerBase,
+    /// The branch this layer's changes live on.
+    pub head: LayerHead,
+}
+
+/// The branch a layer is based on.
+#[derive(Debug, Deserialize)]
+pub struct LayerBase {
+    #[serde(rename = "ref")]
+    pub branch: String,
+}
+
+/// The branch a layer's changes live on.
+#[derive(Debug, Deserialize)]
+pub struct LayerHead {
+    pub sha: String,
+}
+
+/// A branch and the commit it points at.
+#[derive(Debug, Deserialize)]
+struct Branch {
+    sha: String,
+}
+
+/// The commits one branch is behind another one by.
+#[derive(Debug, Deserialize)]
+struct Comparison {
+    #[serde(default)]
+    behind_by: u32,
 }
 
 impl StackLayer {
@@ -335,6 +365,33 @@ impl GitHubClient {
             .await?;
         ensure_success(resp).await?;
         Ok(())
+    }
+
+    /// The commit a branch points at.
+    pub async fn branch_sha(&self, repo: &Repo, branch: &str) -> Result<String> {
+        let url = format!(
+            "{}/repos/{}/{}/branches/{branch}",
+            self.base_url, repo.owner, repo.name
+        );
+        let resp = self.client.get(&url).send().await?;
+        let resp = ensure_success(resp).await?;
+        let tip: Branch = resp.json().await.context("failed to read the branch")?;
+        Ok(tip.sha)
+    }
+
+    /// The commits a branch is behind another one by.
+    pub async fn commits_behind(&self, repo: &Repo, base_sha: &str, head_sha: &str) -> Result<u32> {
+        let url = format!(
+            "{}/repos/{}/{}/compare/{base_sha}...{head_sha}",
+            self.base_url, repo.owner, repo.name
+        );
+        let resp = self.client.get(&url).send().await?;
+        let resp = ensure_success(resp).await?;
+        let comparison: Comparison = resp
+            .json()
+            .await
+            .context("failed to read the branch comparison")?;
+        Ok(comparison.behind_by)
     }
 
     /// List every comment on a pull request's issue timeline, oldest first.
@@ -606,7 +663,7 @@ mod tests {
 
     #[test]
     fn stack_layers_are_parsed_bottom_to_top() {
-        let json = r#"{"id":1,"number":7,"open":true,"base":{"ref":"trunk","sha":null},"pull_requests":[{"number":2,"state":"closed","draft":false,"merged_at":"2026-12-05T09:03:14Z","user":{"login":"alice"}},{"number":3,"state":"open","draft":true,"merged_at":null,"user":{"login":"bob"}}]}"#;
+        let json = r#"{"id":1,"number":7,"open":true,"base":{"ref":"trunk","sha":null},"pull_requests":[{"number":2,"state":"closed","draft":false,"merged_at":"2026-12-05T09:03:14Z","user":{"login":"alice"},"base":{"ref":"trunk","sha":null},"head":{"ref":"alice/feature","sha":"aaa"}},{"number":3,"state":"open","draft":true,"merged_at":null,"user":{"login":"bob"},"base":{"ref":"alice/feature","sha":"aaa"},"head":{"ref":"bob/feature","sha":"bbb"}}]}"#;
 
         let stack: Stack = serde_json::from_str(json).unwrap();
 
@@ -623,6 +680,8 @@ mod tests {
         assert_eq!(stack.pull_requests[1].number, 3);
         assert!(stack.pull_requests[1].draft);
         assert!(stack.pull_requests[1].merged_at.is_none());
+        assert_eq!(stack.pull_requests[1].base.branch, "alice/feature");
+        assert_eq!(stack.pull_requests[1].head.sha, "bbb");
         assert!(stack.pull_requests[1].is_open());
         assert!(!stack.pull_requests[1].is_merged());
         assert_eq!(

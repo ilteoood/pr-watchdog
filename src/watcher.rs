@@ -90,6 +90,10 @@ struct DiscoveredLayer {
     draft: bool,
     /// The trust decision for the layer. A closed layer is never judged.
     trusted: Option<bool>,
+    /// The branch this layer is based on.
+    base_branch: String,
+    /// The commit this layer's branch points at.
+    head_sha: String,
 }
 
 /// Read a native stack: its layers bottom to top, each with the trust decision
@@ -120,6 +124,8 @@ async fn discover_stack(
             merged: layer.is_merged(),
             draft: layer.draft,
             trusted,
+            base_branch: layer.base.branch.clone(),
+            head_sha: layer.head.sha.clone(),
         });
     }
     Ok(DiscoveredStack {
@@ -169,6 +175,14 @@ async fn process_stack(
         return Ok(());
     };
 
+    if update_behind_layer(client, repo, &stack, &run).await? {
+        info!(
+            repo = %repo,
+            stack = stack.number,
+            "stack updated; merging on the next pass"
+        );
+        return Ok(());
+    }
     match client.merge_stack(repo, target.number).await? {
         MergeOutcome::Pending => {
             info!(
@@ -206,6 +220,39 @@ async fn process_stack(
     }
 
     Ok(())
+}
+
+/// Update the lowest layer of the run that is behind its base branch. GitHub
+/// applies the update in the background, so a stack is updated one layer per
+/// pass.
+async fn update_behind_layer(
+    client: &GitHubClient,
+    repo: &Repo,
+    stack: &DiscoveredStack,
+    run: &[&DiscoveredLayer],
+) -> Result<bool> {
+    for layer in run {
+        let base_sha = client.branch_sha(repo, &layer.base_branch).await?;
+        let behind = client
+            .commits_behind(repo, &base_sha, &layer.head_sha)
+            .await?;
+
+        if behind == 0 {
+            continue;
+        }
+
+        info!(
+            repo = %repo,
+            stack = stack.number,
+            layer = layer.number,
+            behind,
+            "updating layer branch"
+        );
+        client.update_branch(repo, layer.number).await?;
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 /// The layers a stack is merged as: the open, non-draft layers that start at
@@ -423,6 +470,8 @@ mod tests {
             merged: !open,
             draft,
             trusted,
+            base_branch: "main".to_string(),
+            head_sha: "0".repeat(40),
         }
     }
 

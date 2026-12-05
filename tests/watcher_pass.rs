@@ -29,14 +29,18 @@ async fn a_pass_reads_a_stack_once_and_judges_every_open_layer() {
                     "state": "open",
                     "draft": false,
                     "merged_at": null,
-                    "user": { "login": "alice" }
+                    "user": { "login": "alice" },
+                    "base": { "ref": "main", "sha": "main-sha" },
+                    "head": { "ref": "alice/feature", "sha": "sha-2" }
                 },
                 {
                     "number": 3,
                     "state": "open",
                     "draft": false,
                     "merged_at": null,
-                    "user": { "login": "bob" }
+                    "user": { "login": "bob" },
+                    "base": { "ref": "alice/feature", "sha": "sha-2" },
+                    "head": { "ref": "bob/feature", "sha": "sha-3" }
                 }
             ]
         })))
@@ -96,17 +100,45 @@ async fn a_trusted_stack_is_merged_as_one_group() {
                     "state": "open",
                     "draft": false,
                     "merged_at": null,
-                    "user": { "login": "octo" }
+                    "user": { "login": "octo" },
+                    "base": { "ref": "main", "sha": "main-sha" },
+                    "head": { "ref": "bottom-layer", "sha": "sha-2" }
                 },
                 {
                     "number": 3,
                     "state": "open",
                     "draft": false,
                     "merged_at": null,
-                    "user": { "login": "octo" }
+                    "user": { "login": "octo" },
+                    "base": { "ref": "bottom-layer", "sha": "sha-2" },
+                    "head": { "ref": "top-layer", "sha": "sha-3" }
                 }
             ]
         })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/branches/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": "main-sha" })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/compare/main-sha...sha-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "behind_by": 0 })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/branches/bottom-layer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": "sha-2" })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/compare/sha-2...sha-3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "behind_by": 0 })))
         .mount(&server)
         .await;
 
@@ -135,6 +167,10 @@ async fn a_trusted_stack_is_merged_as_one_group() {
         vec![
             "/repos/octo/demo/pulls",
             "/repos/octo/demo/stacks/7",
+            "/repos/octo/demo/branches/main",
+            "/repos/octo/demo/compare/main-sha...sha-2",
+            "/repos/octo/demo/branches/bottom-layer",
+            "/repos/octo/demo/compare/sha-2...sha-3",
             "/repos/octo/demo/pulls/3/merge-async",
         ]
     );
@@ -144,5 +180,74 @@ async fn a_trusted_stack_is_merged_as_one_group() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&merge.body).unwrap(),
         json!({ "merge_method": "squash" })
+    );
+}
+
+#[tokio::test]
+async fn a_stack_behind_its_base_is_updated_before_it_is_merged() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "number": 2, "title": "bottom layer", "draft": false, "stack": { "number": 7 } }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/stacks/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7,
+            "pull_requests": [
+                {
+                    "number": 2,
+                    "state": "open",
+                    "draft": false,
+                    "merged_at": null,
+                    "user": { "login": "octo" },
+                    "base": { "ref": "main", "sha": "main-sha" },
+                    "head": { "ref": "bottom-layer", "sha": "sha-2" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/branches/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": "main-sha" })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/demo/compare/main-sha...sha-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "behind_by": 3 })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/repos/octo/demo/pulls/2/update-branch"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "message": "Updating pull request branch.",
+            "url": "https://api.github.com/repos/octo/demo/pulls/2"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = client(&server);
+    watcher::run_pass(&client, &[repo()], "octo", &["octo".to_string()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        requested_paths(&server).await,
+        vec![
+            "/repos/octo/demo/pulls",
+            "/repos/octo/demo/stacks/7",
+            "/repos/octo/demo/branches/main",
+            "/repos/octo/demo/compare/main-sha...sha-2",
+            "/repos/octo/demo/pulls/2/update-branch",
+        ]
     );
 }
