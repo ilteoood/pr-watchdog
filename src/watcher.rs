@@ -38,13 +38,115 @@ async fn process_repo(
     let prs = client.list_open_pull_requests(repo).await?;
     info!(repo = %repo, count = prs.len(), "checking open pull requests");
 
-    for pr in prs {
+    let (stack_numbers, standalone) = split_stacks(&prs);
+
+    for stack_number in stack_numbers {
+        if let Err(err) = process_stack(client, repo, stack_number, trusted_logins).await {
+            warn!(repo = %repo, stack = stack_number, error = %err, "failed to process stack");
+        }
+    }
+
+    for pr in standalone {
         if pr.draft {
             continue;
         }
-        if let Err(err) = process_pull_request(client, repo, &pr, me, trusted_logins).await {
+        if let Err(err) = process_pull_request(client, repo, pr, me, trusted_logins).await {
             warn!(repo = %repo, pr = pr.number, error = %err, "failed to process pull request");
         }
+    }
+    Ok(())
+}
+
+/// Split the listed pull requests into the native stacks they belong to and the
+/// pull requests that stand alone. A stack is read once, from its own API, and
+/// its members never take the standalone path.
+fn split_stacks(prs: &[PullRequest]) -> (Vec<u64>, Vec<&PullRequest>) {
+    let mut stack_numbers = Vec::new();
+    let mut standalone = Vec::new();
+    for pr in prs {
+        match &pr.stack {
+            Some(stack) => {
+                if !stack_numbers.contains(&stack.number) {
+                    stack_numbers.push(stack.number);
+                }
+            }
+            None => standalone.push(pr),
+        }
+    }
+    (stack_numbers, standalone)
+}
+
+/// A native stack and its layers, bottom to top.
+struct DiscoveredStack {
+    number: u64,
+    layers: Vec<DiscoveredLayer>,
+}
+
+/// One layer of a native stack.
+struct DiscoveredLayer {
+    number: u64,
+    open: bool,
+    merged: bool,
+    draft: bool,
+    /// The trust decision for the layer. A closed layer is never judged.
+    trusted: Option<bool>,
+}
+
+/// Read a native stack: its layers bottom to top, each with the trust decision
+/// made for it.
+async fn discover_stack(
+    client: &GitHubClient,
+    repo: &Repo,
+    stack_number: u64,
+    trusted_logins: &[String],
+) -> Result<DiscoveredStack> {
+    let stack = client.get_stack(repo, stack_number).await?;
+    let mut layers = Vec::with_capacity(stack.pull_requests.len());
+    for layer in &stack.pull_requests {
+        let open = layer.is_open();
+        let trusted = if open {
+            let author = layer.user.as_ref().map(|user| user.login.as_str());
+            Some(
+                trust_reason(client, repo, layer.number, author, trusted_logins)
+                    .await?
+                    .is_some(),
+            )
+        } else {
+            None
+        };
+        layers.push(DiscoveredLayer {
+            number: layer.number,
+            open,
+            merged: layer.is_merged(),
+            draft: layer.draft,
+            trusted,
+        });
+    }
+    Ok(DiscoveredStack {
+        number: stack.number,
+        layers,
+    })
+}
+
+/// Discover a native stack and report the layers it is made of.
+async fn process_stack(
+    client: &GitHubClient,
+    repo: &Repo,
+    stack_number: u64,
+    trusted_logins: &[String],
+) -> Result<()> {
+    let stack = discover_stack(client, repo, stack_number, trusted_logins).await?;
+    for layer in &stack.layers {
+        info!(
+            repo = %repo,
+            stack = stack.number,
+            layer = layer.number,
+            open = layer.open,
+            merged = layer.merged,
+            draft = layer.draft,
+            trusted = layer.trusted,
+            "stack layer"
+        );
     }
     Ok(())
 }
@@ -66,24 +168,18 @@ async fn process_pull_request(
         return resolve_dependabot_conflict(client, repo, number, me).await;
     }
 
-    let created_by_trusted = trusted_logins.iter().any(|l| l == &detail.user.login);
-    let approved_by_trusted = if created_by_trusted {
-        false
-    } else {
-        let reviews = client.list_reviews(repo, number).await?;
-        trusted_users_approved(&reviews, trusted_logins)
-    };
-
-    if !created_by_trusted && !approved_by_trusted {
+    let author = detail.user.login.as_str();
+    let Some(reason) = trust_reason(client, repo, number, Some(author), trusted_logins).await?
+    else {
         info!(
             repo = %repo,
             pr = number,
             title = %pr.title,
-            author = detail.user.login.as_str(),
+            author,
             "pull request is not trusted; skipping"
         );
         return Ok(());
-    }
+    };
 
     let state = detail.mergeable_state.as_str();
 
@@ -113,12 +209,6 @@ async fn process_pull_request(
         return Ok(());
     }
 
-    let reason = if created_by_trusted {
-        "created by trusted user"
-    } else {
-        "approved by trusted user"
-    };
-    let author = detail.user.login.as_str();
     info!(
         repo = %repo,
         pr = number,
@@ -131,6 +221,27 @@ async fn process_pull_request(
     debug!(repo = %repo, pr = number, "pull request merged successfully");
 
     Ok(())
+}
+
+/// Why a pull request is trusted, or `None` when it is not: it was created by a
+/// trusted login, or approved by one.
+async fn trust_reason(
+    client: &GitHubClient,
+    repo: &Repo,
+    number: u64,
+    author: Option<&str>,
+    trusted_logins: &[String],
+) -> Result<Option<&'static str>> {
+    if let Some(login) = author {
+        if trusted_logins
+            .iter()
+            .any(|trusted| trusted.as_str() == login)
+        {
+            return Ok(Some("created by trusted user"));
+        }
+    }
+    let reviews = client.list_reviews(repo, number).await?;
+    Ok(trusted_users_approved(&reviews, trusted_logins).then_some("approved by trusted user"))
 }
 
 /// Ask Dependabot to resolve a conflicting pull request: a rebase first, a
@@ -179,4 +290,52 @@ async fn resolve_dependabot_conflict(
         "asked dependabot to resolve a merge conflict"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::{MergeMethod, PullRequestStack};
+
+    fn pull_request(number: u64, stack: Option<u64>) -> PullRequest {
+        PullRequest {
+            number,
+            title: format!("pull request {number}"),
+            draft: false,
+            stack: stack.map(|number| PullRequestStack { number }),
+        }
+    }
+
+    #[test]
+    fn split_stacks_separates_stack_members_from_standalone_pull_requests() {
+        let prs = vec![
+            pull_request(1, None),
+            pull_request(2, Some(7)),
+            pull_request(3, Some(7)),
+            pull_request(4, None),
+        ];
+
+        let (stacks, standalone) = split_stacks(&prs);
+
+        assert_eq!(stacks, vec![7]);
+        assert_eq!(
+            standalone.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_created_by_a_trusted_login_is_trusted() {
+        let client = GitHubClient::new("token", MergeMethod::Merge).unwrap();
+        let repo = Repo {
+            owner: "octocat".to_string(),
+            name: "hello-world".to_string(),
+        };
+
+        let reason = trust_reason(&client, &repo, 3, Some("octocat"), &["octocat".to_string()])
+            .await
+            .unwrap();
+
+        assert_eq!(reason, Some("created by trusted user"));
+    }
 }

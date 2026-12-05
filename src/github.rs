@@ -46,6 +46,47 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub draft: bool,
+    /// The native stack the pull request belongs to, when it is a stack member.
+    #[serde(default)]
+    pub stack: Option<PullRequestStack>,
+}
+
+/// The native stack a pull request belongs to.
+#[derive(Debug, Deserialize)]
+pub struct PullRequestStack {
+    pub number: u64,
+}
+
+/// A native stack with its layers ordered bottom to top.
+#[derive(Debug, Deserialize)]
+pub struct Stack {
+    pub number: u64,
+    pub pull_requests: Vec<StackLayer>,
+}
+
+/// One pull request of a native stack.
+#[derive(Debug, Deserialize)]
+pub struct StackLayer {
+    pub number: u64,
+    /// "open" or "closed".
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    pub user: Option<User>,
+}
+
+impl StackLayer {
+    /// The layer is open: it can still be merged or updated.
+    pub fn is_open(&self) -> bool {
+        self.state == "open"
+    }
+
+    /// The layer is already merged. GitHub reports a merged pull request as closed.
+    pub fn is_merged(&self) -> bool {
+        self.merged_at.is_some()
+    }
 }
 
 /// Detailed pull request info including merge state.
@@ -161,6 +202,17 @@ impl GitHubClient {
         resp.json()
             .await
             .context("failed to parse pull request detail")
+    }
+
+    /// Fetch a native stack with its layers ordered bottom to top.
+    pub async fn get_stack(&self, repo: &Repo, stack_number: u64) -> Result<Stack> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/stacks/{stack_number}",
+            repo.owner, repo.name
+        );
+        let resp = self.client.get(&url).send().await?;
+        let resp = ensure_success(resp).await?;
+        resp.json().await.context("failed to parse stack")
     }
 
     /// List reviews for a pull request.
@@ -453,5 +505,54 @@ mod tests {
         let reviews = make_reviews(&[("eve", "APPROVED")]);
         let trusted = vec!["alice".to_string(), "bob".to_string()];
         assert!(!trusted_users_approved(&reviews, &trusted));
+    }
+
+    #[test]
+    fn pull_request_without_a_stack_parses() {
+        let json = r#"{"number":3,"title":"Add feature","draft":false}"#;
+
+        let pr: PullRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(pr.number, 3);
+        assert!(pr.stack.is_none());
+    }
+
+    #[test]
+    fn pull_request_in_a_stack_carries_its_stack_number() {
+        let json = r#"{"number":3,"title":"Add feature","draft":false,"stack":{"id":1,"number":7,"base":{"ref":"trunk","sha":"abc"},"size":2,"position":1}}"#;
+
+        let pr: PullRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(pr.stack.map(|stack| stack.number), Some(7));
+    }
+
+    #[test]
+    fn stack_layers_are_parsed_bottom_to_top() {
+        let json = r#"{"id":1,"number":7,"open":true,"base":{"ref":"trunk","sha":null},"pull_requests":[{"number":2,"state":"closed","draft":false,"merged_at":"2026-12-05T09:03:14Z","user":{"login":"alice"}},{"number":3,"state":"open","draft":true,"merged_at":null,"user":{"login":"bob"}}]}"#;
+
+        let stack: Stack = serde_json::from_str(json).unwrap();
+
+        assert_eq!(stack.number, 7);
+        assert_eq!(stack.pull_requests.len(), 2);
+        assert_eq!(stack.pull_requests[0].number, 2);
+        assert_eq!(stack.pull_requests[0].state, "closed");
+        assert_eq!(
+            stack.pull_requests[0].merged_at.as_deref(),
+            Some("2026-12-05T09:03:14Z")
+        );
+        assert!(!stack.pull_requests[0].is_open());
+        assert!(stack.pull_requests[0].is_merged());
+        assert_eq!(stack.pull_requests[1].number, 3);
+        assert!(stack.pull_requests[1].draft);
+        assert!(stack.pull_requests[1].merged_at.is_none());
+        assert!(stack.pull_requests[1].is_open());
+        assert!(!stack.pull_requests[1].is_merged());
+        assert_eq!(
+            stack.pull_requests[1]
+                .user
+                .as_ref()
+                .map(|user| user.login.as_str()),
+            Some("bob")
+        );
     }
 }
