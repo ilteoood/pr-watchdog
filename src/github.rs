@@ -36,6 +36,7 @@ impl std::fmt::Display for MergeMethod {
 #[derive(Clone)]
 pub struct GitHubClient {
     client: Client,
+    base_url: String,
     merge_method: MergeMethod,
 }
 
@@ -142,6 +143,12 @@ pub struct GitAuthor {
 }
 impl GitHubClient {
     pub fn new(token: &str, merge_method: MergeMethod) -> Result<Self> {
+        Self::with_base_url(API_BASE, token, merge_method)
+    }
+
+    /// Build a client that talks to a custom API base URL, so a test can point
+    /// it at a stub server.
+    pub fn with_base_url(base_url: &str, token: &str, merge_method: MergeMethod) -> Result<Self> {
         let mut headers = header::HeaderMap::new();
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))
             .context("invalid GITHUB_TOKEN value")?;
@@ -164,13 +171,14 @@ impl GitHubClient {
 
         Ok(Self {
             client,
+            base_url: base_url.trim_end_matches('/').to_string(),
             merge_method,
         })
     }
 
     /// Return the login of the authenticated user.
     pub async fn authenticated_login(&self) -> Result<String> {
-        let url = format!("{API_BASE}/user");
+        let url = format!("{}/user", self.base_url);
         let resp = self.client.get(&url).send().await?;
         let resp = ensure_success(resp).await?;
         let user: User = resp
@@ -184,8 +192,8 @@ impl GitHubClient {
     pub async fn list_open_pull_requests(&self, repo: &Repo) -> Result<Vec<PullRequest>> {
         self.paginated("pull request list", |page| {
             format!(
-                "{API_BASE}/repos/{}/{}/pulls?state=open&per_page=100&page={page}",
-                repo.owner, repo.name
+                "{}/repos/{}/{}/pulls?state=open&per_page=100&page={page}",
+                self.base_url, repo.owner, repo.name
             )
         })
         .await
@@ -194,8 +202,8 @@ impl GitHubClient {
     /// Fetch detailed information for a single pull request.
     pub async fn get_pull_request(&self, repo: &Repo, number: u64) -> Result<PullRequestDetail> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/pulls/{number}",
-            repo.owner, repo.name
+            "{}/repos/{}/{}/pulls/{number}",
+            self.base_url, repo.owner, repo.name
         );
         let resp = self.client.get(&url).send().await?;
         let resp = ensure_success(resp).await?;
@@ -207,8 +215,8 @@ impl GitHubClient {
     /// Fetch a native stack with its layers ordered bottom to top.
     pub async fn get_stack(&self, repo: &Repo, stack_number: u64) -> Result<Stack> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/stacks/{stack_number}",
-            repo.owner, repo.name
+            "{}/repos/{}/{}/stacks/{stack_number}",
+            self.base_url, repo.owner, repo.name
         );
         let resp = self.client.get(&url).send().await?;
         let resp = ensure_success(resp).await?;
@@ -218,8 +226,8 @@ impl GitHubClient {
     /// List reviews for a pull request.
     pub async fn list_reviews(&self, repo: &Repo, number: u64) -> Result<Vec<Review>> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/pulls/{number}/reviews?per_page=100",
-            repo.owner, repo.name
+            "{}/repos/{}/{}/pulls/{number}/reviews?per_page=100",
+            self.base_url, repo.owner, repo.name
         );
         let resp = self.client.get(&url).send().await?;
         let resp = ensure_success(resp).await?;
@@ -229,8 +237,8 @@ impl GitHubClient {
     /// Merge a pull request. Returns true on success.
     pub async fn merge_pull_request(&self, repo: &Repo, number: u64) -> Result<()> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/pulls/{number}/merge",
-            repo.owner, repo.name
+            "{}/repos/{}/{}/pulls/{number}/merge",
+            self.base_url, repo.owner, repo.name
         );
         let resp = self
             .client
@@ -246,8 +254,8 @@ impl GitHubClient {
     /// update-branch API (no local clone required).
     pub async fn update_branch(&self, repo: &Repo, number: u64) -> Result<()> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/pulls/{number}/update-branch",
-            repo.owner, repo.name
+            "{}/repos/{}/{}/pulls/{number}/update-branch",
+            self.base_url, repo.owner, repo.name
         );
         let resp = self
             .client
@@ -263,8 +271,8 @@ impl GitHubClient {
     pub async fn list_issue_comments(&self, repo: &Repo, number: u64) -> Result<Vec<IssueComment>> {
         self.paginated("pull request comments", |page| {
             format!(
-                "{API_BASE}/repos/{}/{}/issues/{number}/comments?per_page=100&page={page}",
-                repo.owner, repo.name
+                "{}/repos/{}/{}/issues/{number}/comments?per_page=100&page={page}",
+                self.base_url, repo.owner, repo.name
             )
         })
         .await
@@ -278,8 +286,8 @@ impl GitHubClient {
     ) -> Result<Vec<PullRequestCommit>> {
         self.paginated("pull request commits", |page| {
             format!(
-                "{API_BASE}/repos/{}/{}/pulls/{number}/commits?per_page=100&page={page}",
-                repo.owner, repo.name
+                "{}/repos/{}/{}/pulls/{number}/commits?per_page=100&page={page}",
+                self.base_url, repo.owner, repo.name
             )
         })
         .await
@@ -288,8 +296,8 @@ impl GitHubClient {
     /// Post a comment on the pull request's issue timeline.
     pub async fn create_issue_comment(&self, repo: &Repo, number: u64, body: &str) -> Result<()> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/issues/{number}/comments",
-            repo.owner, repo.name
+            "{}/repos/{}/{}/issues/{number}/comments",
+            self.base_url, repo.owner, repo.name
         );
         let resp = self
             .client
