@@ -7,6 +7,8 @@ A small Rust service that watches GitHub repositories and, on a cron schedule:
 - **Merges** open pull requests **created or approved by any login listed in
   `TRUSTED_USERS`** that are ready to merge. This lets the watchdog act on
   behalf of multiple trusted users without sharing credentials.
+- **Merges** stacked pull requests **as one group**: a pull request that belongs
+  to a GitHub stack is never merged on its own.
 - **Updates** pull requests that are behind their base branch using GitHub's
   [update-branch API](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch)
   (no local clone is ever performed). This merges the latest base branch into the
@@ -84,6 +86,35 @@ The service reads each PR's `mergeable` flag and `mergeable_state` from GitHub:
 - Any other state (e.g. `blocked`, `dirty`, `unstable`, `unknown`) is skipped.
 
 Draft pull requests are always skipped.
+
+Stacked pull requests are not judged this way: GitHub decides whether a stack
+can merge, and the watchdog only asks.
+
+## Stacked pull requests
+
+GitHub lets a pull request sit on top of another one, in a chain where each
+pull request is based on the branch of the one below it. The watchdog treats
+that chain as a single unit:
+
+- A pull request that belongs to a stack is **never merged on its own**. It is
+  merged together with the layers below it, in a single request.
+- The layers that are merged are the **run**: the open, non-draft layers that
+  start at the lowest open layer of the stack, up to the first draft or closed
+  layer. A draft or closed layer ends the run, and that layer and the layers
+  above it are left to a human.
+- Every open layer of the stack has to be **created or approved** by you or by
+  a login in `TRUSTED_USERS`. A stack with one untrusted layer is left alone
+  entirely: it is neither merged nor updated.
+- A layer that is behind its base branch is **updated** first, the lowest such
+  layer first and one layer per pass. The stack is merged on the pass after the
+  update has landed.
+
+Layers that are already merged stay in the stack. They are history: they are
+never judged, never updated and never merged again.
+
+Merging a stack uses GitHub's
+[asynchronous merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request),
+which lands the requested layer and every open layer below it in one operation.
 
 ## Conflicting Dependabot pull requests
 
